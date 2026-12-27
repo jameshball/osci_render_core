@@ -127,6 +127,11 @@ public:
             ::close(descriptors[1]);
             return false;
         }
+#if JUCE_MAC
+        // macOS sends SIGPIPE to the whole process, so blocking it on the thread
+        // that writes leaves another to be ended by it.
+        fcntl(descriptors[1], F_SETNOSIGPIPE, 1);
+#endif
         posix_spawn_file_actions_t actions;
         posix_spawnattr_t attributes;
         const bool actionsReady = posix_spawn_file_actions_init(&actions) == 0;
