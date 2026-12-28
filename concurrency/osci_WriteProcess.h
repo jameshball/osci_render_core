@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <climits>
+#include <functional>
 
 #if JUCE_WINDOWS
 #ifndef NOMINMAX
@@ -126,6 +127,11 @@ public:
             ::close(descriptors[1]);
             return false;
         }
+#if JUCE_MAC
+        // macOS sends SIGPIPE to the whole process, so blocking it on the thread
+        // that writes leaves another to be ended by it.
+        fcntl(descriptors[1], F_SETNOSIGPIPE, 1);
+#endif
         posix_spawn_file_actions_t actions;
         posix_spawnattr_t attributes;
         const bool actionsReady = posix_spawn_file_actions_init(&actions) == 0;
@@ -240,8 +246,15 @@ public:
         return written;
     }
 
-    bool close(int timeoutMs = 5000) {
+    // Closes the pipe and waits for the process to exit. A negative timeout waits until
+    // it exits on its own; shouldAbort, polled while waiting, kills it early.
+    bool close(int timeoutMs = 5000, const std::function<bool()>& shouldAbort = {}) {
         bool succeeded = true;
+        const bool waitForever = timeoutMs < 0;
+        const auto deadline = juce::Time::getMillisecondCounterHiRes() + std::max(0, timeoutMs);
+        const auto timedOut = [&] {
+            return (!waitForever && remainingMs(deadline) == 0) || (shouldAbort != nullptr && shouldAbort());
+        };
 #if JUCE_WINDOWS
         if (pipe != INVALID_HANDLE_VALUE) {
             CloseHandle(pipe);
@@ -249,8 +262,12 @@ public:
         }
         if (process != nullptr) {
             DWORD exitCode = 1;
-            succeeded = WaitForSingleObject(process, static_cast<DWORD>(std::max(0, timeoutMs))) == WAIT_OBJECT_0
-                && GetExitCodeProcess(process, &exitCode) && exitCode == 0;
+            DWORD waitResult = WAIT_TIMEOUT;
+            do {
+                const int waitMs = waitForever ? 10 : std::min(10, remainingMs(deadline));
+                waitResult = WaitForSingleObject(process, static_cast<DWORD>(waitMs));
+            } while (waitResult == WAIT_TIMEOUT && !timedOut());
+            succeeded = waitResult == WAIT_OBJECT_0 && GetExitCodeProcess(process, &exitCode) && exitCode == 0;
             if (!succeeded) {
                 TerminateJobObject(job, 1);
             }
@@ -271,7 +288,6 @@ public:
             pipe = -1;
         }
         if (process > 0) {
-            const auto deadline = juce::Time::getMillisecondCounterHiRes() + std::max(0, timeoutMs);
             int status = 0;
             pid_t result;
             do {
@@ -284,7 +300,7 @@ public:
                     succeeded = false;
                     break;
                 }
-                if (remainingMs(deadline) == 0) {
+                if (timedOut()) {
                     succeeded = false;
                     kill(-process, SIGKILL);
                     do {
@@ -292,7 +308,7 @@ public:
                     } while (result < 0 && errno == EINTR);
                     break;
                 }
-                juce::Thread::sleep(std::min(10, remainingMs(deadline)));
+                juce::Thread::sleep(waitForever ? 10 : std::min(10, remainingMs(deadline)));
             } while (true);
             process = -1;
         }
